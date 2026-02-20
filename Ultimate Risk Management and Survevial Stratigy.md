@@ -1,4 +1,4 @@
-# Personal Trading Risk Management System
+# Ultimate Risk Management and Survival Strategy
  
  ## 1) Purpose (Read First)
  
@@ -9,9 +9,7 @@
  **Failure rule:** If I fail a cycle or hit my liquidation line, I must stop and take a break. No immediate comeback trades.
  
  The longer you survive in the market, the closer you move toward long-term success. A trader can improve only if the account is still alive.
- 
- All amounts in this document are in **USD ($)**.
- 
+  
  ---
  
  ## 2) Definitions (So the Rules Stay Clear)
@@ -29,7 +27,7 @@
  ## 3) Non‑Negotiable Risk Rules
  
  - **No stop loss = no trade.**
- - **After failure (liquidation line hit), I must take a break.**
+ - **After failure (liquidation line hit), I must take a break of at least 3 days.**
  - I only take trades that meet **all** strategy criteria.
  - I will skip:
    - FOMO trades
@@ -137,14 +135,14 @@
  
  - If I don’t see a correct setup, I **do not trade**.
  - If an instrument is messy, sideways, or feels “trappy,” I avoid it.
- - I avoid meme coins and low-quality markets.
+ - I avoid meme coins and low-quality markets. (  Need at least  30% of move )
  - If I have doubt, I do not trade.
  
  ---
  
  ## 9) Beginner Execution Rules (To Avoid Bad Orders)
  
- - Until I am advanced, I avoid forcing full reversal trades.
+ - Until I am advanced, I avoid forcing full reversal Long trades ( Big  Risk / Reward ratio).
  - I take only the trades I understand clearly.
  - If I take a loss in Cycle #1:
    - I do not chase the market.
