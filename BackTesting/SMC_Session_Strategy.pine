@@ -1,0 +1,347 @@
+//@version=5
+// ============================================================
+// SMC SESSION BREAKOUT STRATEGY  v2
+// ============================================================
+// Full flow enforced per session:
+//  1.  Mark first-hour candle OHLC zone  (liquidity pool)
+//  2.  Wait for a candle that CLOSES outside that zone  (breakout confirmed)
+//  3.  After the breakout, detect the FVG the displacement left behind
+//  4.  Price retests back into the FVG zone
+//  5.  A STRONG REJECTION candle forms inside the FVG  → ENTRY
+//        Bull rejection : long lower wick + bullish body  (hammer)
+//        Bear rejection : long upper wick + bearish body  (shooting star)
+//  6.  SL  = full rejection candle range  (low for long, high for short)
+//  7.  TP  = entry ± (entry – SL) × RR
+//  8.  ONE trade per session  — no more entries once a trade fires
+// ============================================================
+strategy(
+     title             = "SMC Session Breakout v2",
+     overlay           = true,
+     initial_capital   = 10000,
+     default_qty_type  = strategy.percent_of_equity,
+     default_qty_value = 1,
+     commission_type   = strategy.commission.percent,
+     commission_value  = 0.05,
+     slippage          = 2,
+     max_boxes_count   = 300,
+     max_lines_count   = 100
+ )
+
+// ─── INPUTS ──────────────────────────────────────────────────────────────────
+G_S = "── Session ──"
+G_R = "── Rejection Candle ──"
+G_M = "── Risk Management ──"
+G_D = "── Backtest Date Range ──"
+
+sessionInput  = input.session("0800-1200",
+     "Session (UTC)  [London 0800-1200 | NY 1300-1700 | Asia 0000-0400]",
+     group=G_S)
+sessionTZ     = input.string("UTC", "Timezone", group=G_S)
+firstHourMins = input.int(60, "First Candle Window (mins)",
+     group=G_S, minval=15, maxval=240, step=15)
+
+wickRatio     = input.float(1.2,  "Rejection Wick : Body Ratio",
+     group=G_R, minval=0.5, step=0.25,
+     tooltip="Rejection wick must be ≥ N × body size. 1.2 = wick is 1.2× body.")
+minBodyPct    = input.float(0.10, "Min Body % of Candle Range",
+     group=G_R, minval=0.05, step=0.05)
+maxOppWick    = input.float(0.40, "Max Opposite Wick % of Range",
+     group=G_R, minval=0.00, step=0.05,
+     tooltip="Opposite wick must stay small. 0.40 = ≤ 40% of candle range.")
+
+obRetestPct   = input.float(0.50, "OB Retest Zone Width (% of 1H range)",
+     group=G_M, minval=0.10, step=0.10,
+     tooltip="After breakout, width of the Order Block retest zone around fhHigh/fhLow. 0.5 = 50% of first-hour range.")
+riskRR        = input.float(2.0, "Risk : Reward Ratio",
+     group=G_M, minval=0.5, step=0.5)
+
+startDate = input.time(timestamp("2026-01-01 00:00 +0000"), "Start", group=G_D)
+endDate   = input.time(timestamp("2026-03-15 00:00 +0000"), "End",   group=G_D)
+
+// ─── UTILITIES ───────────────────────────────────────────────────────────────
+inDateRange = time >= startDate and time <= endDate
+inSession   = not na(time(timeframe.period, sessionInput, sessionTZ))
+newDay      = ta.change(time("D")) != 0
+
+// ─── PERSISTENT STATE ────────────────────────────────────────────────────────
+var float fhHigh        = na      // first-hour high
+var float fhLow         = na      // first-hour low
+var bool  rangeSet      = false   // true once first-hour range is fully built
+var int   sessBar       = 0       // bar counter inside session
+
+var bool  brokeBull     = false   // session had a bullish breakout
+var bool  brokeBear     = false   // session had a bearish breakout
+
+var float fvgTop        = na      // top of the active FVG zone
+var float fvgBot        = na      // bottom of the active FVG zone
+var bool  fvgActive     = false   // an FVG zone is waiting to be retested
+var bool  fvgIsBull     = false   // true = bullish FVG, false = bearish FVG
+
+var bool  sessionTraded = false   // one trade per session guard
+
+var box   fhBox         = na      // first-hour range box handle
+var box   fvgBox        = na      // active FVG box handle
+var box   tradeRiskBox  = na      // risk zone of the last trade (SL → entry)
+var box   tradeRwrdBox  = na      // reward zone of the last trade (entry → TP)
+
+// ─── DAILY RESET  (clears all state and old boxes on every new calendar day) ─
+if newDay
+    fhHigh        := na
+    fhLow         := na
+    rangeSet      := false
+    sessBar       := 0
+    brokeBull     := false
+    brokeBear     := false
+    fvgTop        := na
+    fvgBot        := na
+    fvgActive     := false
+    fvgIsBull     := false
+    sessionTraded := false
+    // Boxes are intentionally NOT deleted — historical session/FVG zones stay on chart.
+    // box.set_right updates only the latest handle each session, so old boxes are unaffected.
+    // max_boxes_count=300 auto-prunes the oldest ones when the limit is reached.
+
+// ─── STEP 1 : BUILD FIRST-HOUR RANGE ─────────────────────────────────────────
+if inSession and not rangeSet
+    sessBar := sessBar + 1
+    fhHigh  := sessBar == 1 ? high : math.max(fhHigh, high)
+    fhLow   := sessBar == 1 ? low  : math.min(fhLow,  low)
+    if sessBar * timeframe.multiplier >= firstHourMins
+        rangeSet := true
+
+// Draw the first-hour zone box (once when range is confirmed)
+if rangeSet and not rangeSet[1]
+    fhBox := box.new(
+         bar_index - sessBar, fhHigh,
+         bar_index,           fhLow,
+         border_color = color.new(color.orange, 10),
+         bgcolor      = color.new(color.orange, 88),
+         border_width = 1
+     )
+
+// Extend fhBox right edge to current bar while session is active
+// This keeps the box anchored to price — NO extend.right (which freezes vertically)
+if rangeSet and inSession and not na(fhBox)
+    box.set_right(fhBox, bar_index + 1)
+
+// Price-in-FVG check — needed here before box.set_right AND in entry conditions below
+priceInFVG = fvgActive and (low <= fvgTop) and (high >= fvgBot)
+
+// Extend fvgBox right edge to current bar while FVG is active and not yet tapped
+if fvgActive and not priceInFVG and not na(fvgBox)
+    box.set_right(fvgBox, bar_index + 1)
+
+// Lines that keep refreshing with current session levels
+plot(rangeSet ? fhHigh : na, "1H High", color=color.orange, linewidth=1, style=plot.style_linebr)
+plot(rangeSet ? fhLow  : na, "1H Low",  color=color.orange, linewidth=1, style=plot.style_linebr)
+
+// ─── STEP 2 : BREAKOUT DETECTION ─────────────────────────────────────────────
+// Only allow ONE direction per session. First breakout wins.
+if rangeSet and not brokeBull and not brokeBear
+    if close > fhHigh
+        brokeBull := true
+    else if close < fhLow
+        brokeBear := true
+
+// Mark the breakout bar visually
+plotshape(rangeSet and not brokeBull[1] and brokeBull,
+         title="Bull Breakout", style=shape.triangleup, location=location.belowbar,
+         color=color.new(color.teal, 20), size=size.tiny)
+plotshape(rangeSet and not brokeBear[1] and brokeBear,
+         title="Bear Breakout", style=shape.triangledown, location=location.abovebar,
+         color=color.new(color.red, 20), size=size.tiny)
+
+// ─── STEP 3 : FVG DETECTION (only after the breakout) ────────────────────────
+// Bullish FVG : candle[0].low  > candle[2].high  → gap above (after bull break)
+// Bearish FVG : candle[0].high < candle[2].low   → gap below (after bear break)
+bullFVGnow = brokeBull and (low  > high[2])
+bearFVGnow = brokeBear and (high < low[2])
+
+if bullFVGnow
+    fvgTop    := low        // top of bullish FVG = current bar low
+    fvgBot    := high[2]    // bottom = 2-bars-ago high
+    fvgActive := true
+    fvgIsBull := true
+    if not na(fvgBox)
+        box.delete(fvgBox)
+    fvgBox := box.new(
+         bar_index - 2, fvgTop, bar_index + 30, fvgBot,
+         border_color = color.new(color.teal, 0),
+         bgcolor      = color.new(color.teal, 82)
+     )
+
+if bearFVGnow
+    fvgTop    := low[2]     // top of bearish FVG = 2-bars-ago low
+    fvgBot    := high       // bottom = current bar high
+    fvgActive := true
+    fvgIsBull := false
+    if not na(fvgBox)
+        box.delete(fvgBox)
+    fvgBox := box.new(
+         bar_index - 2, fvgTop, bar_index + 30, fvgBot,
+         border_color = color.new(color.red, 0),
+         bgcolor      = color.new(color.red, 82)
+     )
+
+// ─── STEP 4 : PRICE IN FVG CHECK  (defined earlier — see above STEP 2 section) ─
+
+// ─── STEP 5 : STRONG REJECTION CANDLE ────────────────────────────────────────
+//
+// BULLISH REJECTION  (hammer / pin bar at FVG support)
+//   • Close > Open              → bullish body
+//   • Lower wick ≥ body × wickRatio   → big buying rejection from below
+//   • Upper wick ≤ range × maxOppWick → small upper shadow
+//   • Body ≥ range × minBodyPct       → meaningful body, not a doji
+//
+// BEARISH REJECTION  (shooting star / bearish pin bar at FVG resistance)
+//   • Close < Open              → bearish body
+//   • Upper wick ≥ body × wickRatio   → big selling rejection from above
+//   • Lower wick ≤ range × maxOppWick → small lower shadow
+//   • Body ≥ range × minBodyPct
+// ─────────────────────────────────────────────────────────────────────────────
+cBody     = math.abs(close - open)
+cRange    = high - low
+lowerWick = math.min(open, close) - low
+upperWick = high - math.max(open, close)
+
+strongBullReject =
+     cRange > 0
+     and close > open
+     and (lowerWick >= cBody  * wickRatio)
+     and (upperWick <= cRange * maxOppWick)
+     and (cBody     >= cRange * minBodyPct)
+
+strongBearReject =
+     cRange > 0
+     and close < open
+     and (upperWick >= cBody  * wickRatio)
+     and (lowerWick <= cRange * maxOppWick)
+     and (cBody     >= cRange * minBodyPct)
+
+// ─── OB RETEST ZONE (fallback when no clean 3-candle FVG gap forms) ──────────────────
+// After breakout the broken range level becomes an Order Block.
+// Bull OB : fhHigh ± obTol  (old resistance → new support)
+// Bear OB : fhLow  ± obTol  (old support   → new resistance)
+fhRng        = (not na(fhHigh) and not na(fhLow)) ? (fhHigh - fhLow) : 0.0
+obTol        = fhRng * obRetestPct
+bullOBTop    = fhHigh + obTol
+bullOBBot    = fhHigh - obTol
+bearOBTop    = fhLow  + obTol
+bearOBBot    = fhLow  - obTol
+
+bullOBRetest = brokeBull and not na(fhHigh) and (low <= bullOBTop) and (high >= bullOBBot)
+bearOBRetest = brokeBear and not na(fhLow)  and (low <= bearOBTop) and (high >= bearOBBot)
+
+// Combined entry zone: FVG retest (precise) OR OB retest (fallback)
+inBullZone = (fvgActive and fvgIsBull      and priceInFVG) or (not (fvgActive and fvgIsBull)      and bullOBRetest)
+inBearZone = (fvgActive and not fvgIsBull  and priceInFVG) or (not (fvgActive and not fvgIsBull) and bearOBRetest)
+
+// ─── FINAL ENTRY CONDITIONS ───────────────────────────────────────────────────
+longEntry =
+     rangeSet
+     and brokeBull
+     and inBullZone
+     and strongBullReject
+     and inSession
+     and inDateRange
+     and not sessionTraded
+     and strategy.position_size == 0
+
+shortEntry =
+     rangeSet
+     and brokeBear
+     and inBearZone
+     and strongBearReject
+     and inSession
+     and inDateRange
+     and not sessionTraded
+     and strategy.position_size == 0
+
+// ─── EXECUTION ───────────────────────────────────────────────────────────────
+// SL = full range of the rejection candle (wick-to-wick)
+// TP = entry ± SL-distance × RR
+// Pre-compute levels so they are accessible for trade zone drawing
+slLong  = low
+tpLong  = close + (close - slLong)  * riskRR
+slShort = high
+tpShort = close - (slShort - close) * riskRR
+
+if longEntry
+    strategy.entry("LONG", strategy.long)
+    strategy.exit("LONG EXIT", "LONG", stop=slLong, limit=tpLong)
+    sessionTraded := true
+    fvgActive     := false
+    // Risk zone  : SL → entry  (red)
+    tradeRiskBox  := box.new(bar_index, close,  bar_index + 8, slLong,
+         border_color = color.new(color.red,   20),
+         bgcolor      = color.new(color.red,   70),
+         border_width = 1)
+    // Reward zone : entry → TP  (green)
+    tradeRwrdBox  := box.new(bar_index, tpLong, bar_index + 8, close,
+         border_color = color.new(color.green, 20),
+         bgcolor      = color.new(color.green, 70),
+         border_width = 1)
+
+if shortEntry
+    strategy.entry("SHORT", strategy.short)
+    strategy.exit("SHORT EXIT", "SHORT", stop=slShort, limit=tpShort)
+    sessionTraded := true
+    fvgActive     := false
+    // Risk zone  : entry → SL  (red)
+    tradeRiskBox  := box.new(bar_index, slShort, bar_index + 8, close,
+         border_color = color.new(color.red,   20),
+         bgcolor      = color.new(color.red,   70),
+         border_width = 1)
+    // Reward zone : TP → entry  (green)
+    tradeRwrdBox  := box.new(bar_index, close,   bar_index + 8, tpShort,
+         border_color = color.new(color.green, 20),
+         bgcolor      = color.new(color.green, 70),
+         border_width = 1)
+
+// ─── ENTRY SIGNAL LABELS ─────────────────────────────────────────────────────
+plotshape(longEntry,
+         title="LONG",  style=shape.labelup,
+         location=location.belowbar,
+         color=color.new(color.teal, 0),
+         textcolor=color.white,
+         text="LONG",
+         size=size.normal)
+
+plotshape(shortEntry,
+         title="SHORT", style=shape.labeldown,
+         location=location.abovebar,
+         color=color.new(color.red, 0),
+         textcolor=color.white,
+         text="SHORT",
+         size=size.normal)
+
+// ─── DASHBOARD ───────────────────────────────────────────────────────────────
+var table dash = table.new(
+     position.top_right, 2, 8,
+     bgcolor      = color.new(color.black, 60),
+     border_color = color.new(color.gray, 40),
+     border_width = 1
+ )
+
+tOn  = color.teal
+tOff = color.new(color.gray, 50)
+tRed = color.red
+
+if barstate.islast
+    table.cell(dash, 0, 0, "SMC Status",    text_color=color.orange, text_size=size.small)
+    table.cell(dash, 1, 0, "Value",          text_color=color.orange, text_size=size.small)
+    table.cell(dash, 0, 1, "In Session",     text_color=color.white,  text_size=size.small)
+    table.cell(dash, 1, 1, inSession        ? "YES" : "—", text_color=inSession        ? tOn  : tOff, text_size=size.small)
+    table.cell(dash, 0, 2, "Range Set",      text_color=color.white,  text_size=size.small)
+    table.cell(dash, 1, 2, rangeSet         ? "YES" : "—", text_color=rangeSet         ? tOn  : tOff, text_size=size.small)
+    table.cell(dash, 0, 3, "Bull Breakout",  text_color=color.white,  text_size=size.small)
+    table.cell(dash, 1, 3, brokeBull        ? "YES" : "—", text_color=brokeBull        ? tOn  : tOff, text_size=size.small)
+    table.cell(dash, 0, 4, "Bear Breakout",  text_color=color.white,  text_size=size.small)
+    table.cell(dash, 1, 4, brokeBear        ? "YES" : "—", text_color=brokeBear        ? tRed : tOff, text_size=size.small)
+    table.cell(dash, 0, 5, "FVG Active",     text_color=color.white,  text_size=size.small)
+    table.cell(dash, 1, 5, fvgActive        ? (fvgIsBull ? "BULL" : "BEAR") : "—",
+         text_color = fvgActive ? (fvgIsBull ? tOn : tRed) : tOff, text_size=size.small)
+    table.cell(dash, 0, 6, "Price in FVG",   text_color=color.white,  text_size=size.small)
+    table.cell(dash, 1, 6, priceInFVG       ? "YES" : "—", text_color=priceInFVG       ? color.yellow : tOff, text_size=size.small)
+    table.cell(dash, 0, 7, "Session Traded", text_color=color.white,  text_size=size.small)
+    table.cell(dash, 1, 7, sessionTraded    ? "YES" : "—", text_color=sessionTraded    ? tRed : tOff, text_size=size.small)
